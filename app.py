@@ -11,9 +11,10 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
 import streamlit as st
 
-# ChromaDB uses cosine distance (typically ~0.3-0.6 for relevant Gemini embedding matches)
-MAX_DISTANCE = 0.7
-EMBED_MODEL = "gemini-embedding-001"
+# ChromaDB uses cosine distance with built-in ONNX all-MiniLM-L6-v2 (<= 1.0 = positive similarity)
+MAX_DISTANCE = 1.0
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 SUPPORTED_TYPES = ["pdf", "txt", "md", "csv", "json", "docx", "pptx", "html", "htm", "log"]
 
 st.set_page_config(page_title="Chat with your Documents")
@@ -37,46 +38,63 @@ if app_password and not st.session_state.get("authenticated"):
         st.stop()
     st.session_state.authenticated = True
 
-api_key = get_secret("GEMINI_API_KEY")
-if not api_key:
-    st.error("Missing GEMINI_API_KEY. Add it to .env locally or to your cloud Secrets.")
+groq_key = get_secret("GROQ_API_KEY")
+gemini_key = get_secret("GEMINI_API_KEY")
+if not groq_key and not gemini_key:
+    st.error("Missing GROQ_API_KEY (or GEMINI_API_KEY). Add GROQ_API_KEY to .env locally or to your cloud Secrets.")
     st.stop()
-os.environ["GEMINI_API_KEY"] = api_key
+groq_model = get_secret("GROQ_MODEL") or DEFAULT_GROQ_MODEL
 
 if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex
 
 # Load heavy things once, not on every click
 @st.cache_resource
-def load_gemini():
+def load_gemini(api_key):
     from google import genai
 
-    return genai.Client()
+    return genai.Client(api_key=api_key)
 
 @st.cache_resource
 def load_chroma():
     import chromadb
+    from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
 
     db_path = Path(__file__).resolve().parent / "db"
     chroma = chromadb.PersistentClient(path=str(db_path))
     return chroma.get_or_create_collection(
-        "my_docs_gemini",
+        "my_docs_onnx",
+        embedding_function=DefaultEmbeddingFunction(),
         metadata={"hnsw:space": "cosine"},
     )
 
-with st.spinner("Connecting to Gemini and database..."):
+with st.spinner("Loading embedding model and database..."):
     from pypdf import PdfReader
+    import requests
 
-    gemini = load_gemini()
     collection = load_chroma()
 
-def embed_texts(texts, batch_size=50):
-    vectors = []
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-        resp = gemini.models.embed_content(model=EMBED_MODEL, contents=batch)
-        vectors.extend(e.values for e in resp.embeddings)
-    return vectors
+def generate_answer(prompt):
+    if groq_key:
+        resp = requests.post(
+            GROQ_API_URL,
+            headers={
+                "Authorization": f"Bearer {groq_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": groq_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+            },
+            timeout=60,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text}")
+        return resp.json()["choices"][0]["message"]["content"]
+
+    gemini = load_gemini(gemini_key)
+    return gemini.models.generate_content(model="gemini-2.5-flash", contents=prompt).text
 
 def create_chunks(text, chunk_size=500, overlap=50):
     return [text[i:i + chunk_size]
@@ -174,7 +192,6 @@ def index_document(uploaded_file, session_id):
         return False
     collection.add(
         documents=chunks,
-        embeddings=embed_texts(chunks),
         metadatas=metas,
         ids=ids,
     )
@@ -216,7 +233,7 @@ if question:
         st.markdown(question)
 
     results = collection.query(
-        query_embeddings=embed_texts([question]),
+        query_texts=[question],
         n_results=5,
         where={"doc_key": doc_key(st.session_state.source, st.session_state.session_id)},
     )
@@ -238,8 +255,7 @@ Context:
 
 Question: {question}"""
             try:
-                answer = gemini.models.generate_content(
-                    model="gemini-2.5-flash", contents=prompt).text
+                answer = generate_answer(prompt)
                 locations = list(dict.fromkeys(m["location"] for _, m in good))
                 answer += f"\n\n*Sources: {', '.join(locations)}*"
             except Exception as e:
