@@ -1,0 +1,178 @@
+if study hours \is inc then pro of passing also increase
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Correct!
+Exactly! A large positive weight means that as study hours increase, the model's predicted probability of passing generally increases, assuming other features remain constant.
+
+Remember:
+- Positive weight: Feature increases the log-odds of class 1.
+- Negative weight: Feature decreases the log-odds of class 1.
+- Weight near zero: Feature has little linear influence on the log-odds.
+One important point: weights affect log-odds, not probability directly.
+Next question
+What do you think happens if a feature has a negative weight? Explain using our study-hours example.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+as study hours inc pass pro decreases
+
+
+
+
+
+
+
+
+
+
+
+
+Correct!
+Exactly! If study hours have a negative weight, then increasing study hours decreases the predicted probability of passing, assuming other features remain constant.
+Let's move to the next important topic: Regularization
+Suppose your Logistic Regression model has learned very large weights because it is fitting the training data too closely.
+
+This can lead to overfitting.
+
+Regularization helps control the size of weights to reduce overfitting.
+
+There are two major types:
+1. L1 Regularization (Lasso)
+2. L2 Regularization (Ridge)
+First question: Have you studied overfitting and underfitting before, or should we revise those concepts first?
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+i have studied
+
+
+
+
+
+
+
+
+
+
+
+
+Great! Then let's connect regularization with overfitting.
+
+Why do we need regularization?
+
+When a model overfits, it learns the training data too closely, including noise. Regularization adds a penalty to the loss function to discourage unnecessarily large weights.
+
+For Logistic Regression:
+\[
+\text{New Loss}=\text{Log Loss}+\text{Penalty}
+\]
+
+There are two types:
+- L1 (Lasso): Can make some weights exactly zero. It can help with feature selection.
+- L2 (Ridge): Shrinks weights towards zero but generally doesn't make them exactly zero.
+First question
+Why do you think we penalize large weights? How can that help prevent overfitting?
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+how penaly penalises weight
+
+
+
+
+
+
+
+
+
+
+
+
+Good question! Let's understand how the penalty actually works.
+
+Normally, Logistic Regression minimizes:
+\[
+Loss = LogLoss
+\]
+
+With regularization, we modify the loss function:
+\[
+Loss = LogLoss + \lambda \times Penalty
+\]
+
+Here:
+- Log Loss: Measures how wrong the predictions are.
+- Penalty: Adds an extra cost when weights become large.
+- λ (lambda): Controls how strongly we penalize large weights.
+Example
+Suppose two models have similar Log Loss:
+Model	Log Loss	Penalty
+A (large weights)	0.20	0.50
+B (smaller weights)	0.22	0.10
+
+Their total losses:
+- Model A = 0.70
+- Model B = 0.32
+The optimizer prefers Model B because its total loss is smaller.
+
+Important: We aren't manually reducing weights. The penalty changes the objective function, and Gradient Descent learns weights that balance prediction accuracy with smaller weights.
+Quick question
+What happens if we make lambda (λ) extremely large?
+
+A. The model allows very large weights.
+
+B. The model is strongly discouraged from having large weights.
