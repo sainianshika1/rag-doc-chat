@@ -23,6 +23,13 @@ OPENAI_PROVIDERS = [
     ("Mistral", "MISTRAL_API_KEY", "MISTRAL_MODEL", "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"),
     ("GitHub Models", "GITHUB_TOKEN", "GITHUB_MODEL", "https://models.github.ai/inference/chat/completions", "openai/gpt-4o-mini"),
 ]
+DEFAULT_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemma-4-26b-a4b-it",
+    "gemini-2.5-flash",
+)
 
 st.set_page_config(page_title="Chat with your Documents")
 st.title("Chat with your Documents")
@@ -58,12 +65,15 @@ def build_providers():
                 f"{name} ({model_name})",
                 lambda p, u=url, k=key, m=model_name: call_openai_compatible(u, k, m, p),
             ))
-    gemini_model = get_secret("GEMINI_MODEL") or "gemini-2.5-flash"
-    for key in split_keys(get_secret("GEMINI_API_KEY")):
-        providers.append((
-            f"Gemini ({gemini_model})",
-            lambda p, k=key, m=gemini_model: load_gemini(k).models.generate_content(model=m, contents=p).text,
-        ))
+    gemini_keys = split_keys(get_secret("GEMINI_API_KEY"))
+    custom_gemini = get_secret("GEMINI_MODEL")
+    gemini_models = list(dict.fromkeys(([custom_gemini] if custom_gemini else []) + list(DEFAULT_GEMINI_MODELS)))
+    for gemini_model in gemini_models:
+        for key in gemini_keys:
+            providers.append((
+                f"Gemini ({gemini_model})",
+                lambda p, k=key, m=gemini_model: load_gemini(k).models.generate_content(model=m, contents=p).text,
+            ))
     return providers
 
 if "session_id" not in st.session_state:
@@ -90,12 +100,16 @@ def load_chroma():
     )
 
 def call_openai_compatible(url, api_key, model_name, prompt):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if "models.github.ai" in url:
+        headers["Accept"] = "application/vnd.github+json"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
     resp = requests.post(
         url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers=headers,
         json={
             "model": model_name,
             "messages": [{"role": "user", "content": prompt}],
@@ -105,7 +119,11 @@ def call_openai_compatible(url, api_key, model_name, prompt):
     )
     if not resp.ok:
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-    return resp.json()["choices"][0]["message"]["content"]
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RuntimeError(f"Invalid JSON response (HTTP {resp.status_code}): {resp.text[:150]!r}") from e
+    return data["choices"][0]["message"]["content"]
 
 providers = build_providers()
 if not providers:
