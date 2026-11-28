@@ -149,7 +149,7 @@ def generate_answer(prompt):
             errors.append(f"{label}: {e}")
     raise RuntimeError("All configured API providers failed:\n" + "\n".join(f"- {err}" for err in errors))
 
-def create_chunks(text, chunk_size=500, overlap=50):
+def create_chunks(text, chunk_size=1000, overlap=150):
     return [text[i:i + chunk_size]
             for i in range(0, len(text), chunk_size - overlap)]
 
@@ -231,10 +231,13 @@ def index_document(uploaded_file, session_id):
     name = uploaded_file.name
     key = doc_key(name, session_id)
     # Skip if this document was already indexed in this session
-    if collection.get(where={"doc_key": key}, limit=1)["ids"]:
-        return True
+    existing = collection.get(where={"doc_key": key}, include=[])
+    if existing["ids"]:
+        return len(existing["ids"]), None
     chunks, metas, ids = [], [], []
+    total_chars = 0
     for location, text in extract_sections(uploaded_file):
+        total_chars += len(text.strip())
         for c in create_chunks(text):
             if not c.strip():
                 continue
@@ -242,26 +245,28 @@ def index_document(uploaded_file, session_id):
             metas.append({"location": location, "source": name, "doc_key": key})
             ids.append(f"{key}_{len(ids)}")
     if not chunks:
-        return False
+        return 0, 0
     collection.add(
         documents=chunks,
         metadatas=metas,
         ids=ids,
     )
-    return True
+    return len(chunks), total_chars
 
 uploaded = st.sidebar.file_uploader("Upload a document", type=SUPPORTED_TYPES)
 if uploaded:
     err = None
     with st.spinner(f"Reading {uploaded.name}..."):
         try:
-            ok = index_document(uploaded, st.session_state.session_id)
+            num_chunks, total_chars = index_document(uploaded, st.session_state.session_id)
         except Exception as e:
-            ok = False
+            num_chunks, total_chars = 0, 0
             err = e
-    if ok:
+    if num_chunks > 0:
         st.session_state.source = uploaded.name
-        st.sidebar.success(f"Ready: {uploaded.name}")
+        st.sidebar.success(f"Ready: {uploaded.name} ({num_chunks} chunks)")
+        if total_chars is not None and total_chars < 150:
+            st.sidebar.warning("Very little selectable text was found—this PDF may be mostly images/screenshots.")
     elif err:
         st.sidebar.error(f"Failed to read {uploaded.name}: {err}")
     else:
@@ -287,7 +292,7 @@ if question:
 
     results = collection.query(
         query_texts=[question],
-        n_results=4,
+        n_results=6,
         where={"doc_key": doc_key(st.session_state.source, st.session_state.session_id)},
     )
     good = [(d, m) for d, m, dist in zip(results["documents"][0],
@@ -300,8 +305,9 @@ if question:
             answer = "I couldn't find anything relevant in the document."
         else:
             context = "\n\n".join(f"[{m['location']}]\n{d}" for d, m in good)
-            prompt = f"""Answer the question using ONLY the context below.
-If the context does not contain the answer, say "I don't know based on the provided documents."
+            prompt = f"""You are a helpful assistant answering questions about the uploaded document "{st.session_state.source}".
+Use the context below to answer the question clearly. You may summarize or infer the title, topic, or problem statement directly from the provided excerpts.
+Only say "I don't know based on the provided documents." if the context has no relevant information at all.
 
 Context:
 {context}
