@@ -13,9 +13,16 @@ import streamlit as st
 
 # ChromaDB uses cosine distance with built-in ONNX all-MiniLM-L6-v2 (<= 1.0 = positive similarity)
 MAX_DISTANCE = 1.0
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 SUPPORTED_TYPES = ["pdf", "txt", "md", "csv", "json", "docx", "pptx", "html", "htm", "log"]
+
+# OpenAI-compatible free-tier providers tried in order before falling back to Gemini
+OPENAI_PROVIDERS = [
+    ("Groq", "GROQ_API_KEY", "GROQ_MODEL", "https://api.groq.com/openai/v1/chat/completions", "llama-3.1-8b-instant"),
+    ("OpenRouter", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1/chat/completions", "openrouter/free"),
+    ("Cerebras", "CEREBRAS_API_KEY", "CEREBRAS_MODEL", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b"),
+    ("Mistral", "MISTRAL_API_KEY", "MISTRAL_MODEL", "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"),
+    ("GitHub Models", "GITHUB_TOKEN", "GITHUB_MODEL", "https://models.github.ai/inference/chat/completions", "openai/gpt-4o-mini"),
+]
 
 st.set_page_config(page_title="Chat with your Documents")
 st.title("Chat with your Documents")
@@ -38,12 +45,26 @@ if app_password and not st.session_state.get("authenticated"):
         st.stop()
     st.session_state.authenticated = True
 
-groq_key = get_secret("GROQ_API_KEY")
-gemini_key = get_secret("GEMINI_API_KEY")
-if not groq_key and not gemini_key:
-    st.error("Missing GROQ_API_KEY (or GEMINI_API_KEY). Add GROQ_API_KEY to .env locally or to your cloud Secrets.")
-    st.stop()
-groq_model = get_secret("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+def split_keys(raw):
+    return [k.strip() for k in (raw or "").split(",") if k.strip()]
+
+def build_providers():
+    """Return configured (label, call_fn) pairs in fallback priority order."""
+    providers = []
+    for name, key_env, model_env, url, default_model in OPENAI_PROVIDERS:
+        model_name = get_secret(model_env) or default_model
+        for key in split_keys(get_secret(key_env)):
+            providers.append((
+                f"{name} ({model_name})",
+                lambda p, u=url, k=key, m=model_name: call_openai_compatible(u, k, m, p),
+            ))
+    gemini_model = get_secret("GEMINI_MODEL") or "gemini-2.5-flash"
+    for key in split_keys(get_secret("GEMINI_API_KEY")):
+        providers.append((
+            f"Gemini ({gemini_model})",
+            lambda p, k=key, m=gemini_model: load_gemini(k).models.generate_content(model=m, contents=p).text,
+        ))
+    return providers
 
 if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex
@@ -68,6 +89,29 @@ def load_chroma():
         metadata={"hnsw:space": "cosine"},
     )
 
+def call_openai_compatible(url, api_key, model_name, prompt):
+    resp = requests.post(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        },
+        timeout=60,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    return resp.json()["choices"][0]["message"]["content"]
+
+providers = build_providers()
+if not providers:
+    st.error("No API key found. Add GROQ_API_KEY, OPENROUTER_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY, GITHUB_TOKEN, or GEMINI_API_KEY to .env or Secrets.")
+    st.stop()
+
 with st.spinner("Loading embedding model and database..."):
     from pypdf import PdfReader
     import requests
@@ -75,26 +119,17 @@ with st.spinner("Loading embedding model and database..."):
     collection = load_chroma()
 
 def generate_answer(prompt):
-    if groq_key:
-        resp = requests.post(
-            GROQ_API_URL,
-            headers={
-                "Authorization": f"Bearer {groq_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": groq_model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-            },
-            timeout=60,
-        )
-        if not resp.ok:
-            raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text}")
-        return resp.json()["choices"][0]["message"]["content"]
-
-    gemini = load_gemini(gemini_key)
-    return gemini.models.generate_content(model="gemini-2.5-flash", contents=prompt).text
+    """Try each configured provider in order until one succeeds."""
+    errors = []
+    for label, call_fn in providers:
+        try:
+            text = call_fn(prompt)
+            if text:
+                return text, label
+            errors.append(f"{label}: empty response")
+        except Exception as e:
+            errors.append(f"{label}: {e}")
+    raise RuntimeError("All configured API providers failed:\n" + "\n".join(f"- {err}" for err in errors))
 
 def create_chunks(text, chunk_size=500, overlap=50):
     return [text[i:i + chunk_size]
@@ -234,7 +269,7 @@ if question:
 
     results = collection.query(
         query_texts=[question],
-        n_results=5,
+        n_results=4,
         where={"doc_key": doc_key(st.session_state.source, st.session_state.session_id)},
     )
     good = [(d, m) for d, m, dist in zip(results["documents"][0],
@@ -255,9 +290,9 @@ Context:
 
 Question: {question}"""
             try:
-                answer = generate_answer(prompt)
+                answer, provider_used = generate_answer(prompt)
                 locations = list(dict.fromkeys(m["location"] for _, m in good))
-                answer += f"\n\n*Sources: {', '.join(locations)}*"
+                answer += f"\n\n*Sources: {', '.join(locations)} · {provider_used}*"
             except Exception as e:
                 answer = f"Error: {e}"
         st.markdown(answer)
